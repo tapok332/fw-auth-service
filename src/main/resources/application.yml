@@ -1,0 +1,71 @@
+server:
+  port: 8081
+
+spring:
+  application:
+    name: auth-service
+  threads:
+    virtual:
+      enabled: true
+  datasource:
+    # Local default = PostgreSQL superuser created by init-databases.sql.
+    # docker-compose / prod override via SPRING_DATASOURCE_* env vars
+    # (per-service users — see .env.example). See docs/decisions/0008.
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/foodwise_auth}
+    username: ${SPRING_DATASOURCE_USERNAME:tapok332}
+    password: ${SPRING_DATASOURCE_PASSWORD:admin}
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+        default_schema: public
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+  kafka:
+    bootstrap-servers: ${SPRING_KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+
+jwt:
+  secret:
+    access: ${JWT_SECRET_ACCESS}
+    refresh: ${JWT_SECRET_REFRESH}
+  exp-date:
+    access:
+      expMinutes: 15
+    refresh:
+      expDays: 30
+
+auth:
+  refresh-cookie:
+    # Secure cookies need https; local dev runs plain http on localhost.
+    # Set AUTH_COOKIE_SECURE=true on any https deployment.
+    secure: ${AUTH_COOKIE_SECURE:false}
+
+internal:
+  service:
+    secret: ${INTERNAL_SERVICE_SECRET}
+
+oauth:
+  google:
+    client-id: ${OAUTH_GOOGLE_CLIENT_ID:}
+  apple:
+    client-id: ${OAUTH_APPLE_CLIENT_ID:}
+
+springdoc:
+  swagger-ui:
+    enabled: ${SWAGGER_ENABLED:false}
+    tags-sorter: alpha
+    operations-sorter: alpha
+  api-docs:
+    enabled: ${SWAGGER_ENABLED:false}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+
+logging:
+  pattern:
+    level: "%5p [${spring.application.name:-},%X{requestId:-},%X{userId:-}]"
