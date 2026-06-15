@@ -20,25 +20,56 @@ The service runs on port `8081` and is reachable at `/auth/**` through the gatew
 
 ---
 
+## Architecture
+
+The service follows **hexagonal architecture (ports & adapters)** with a separate, framework-free domain model — see [ADR 0014](https://github.com/tapok332/foodwise-platform) for the platform-wide decision.
+
+```
+kh.karazin.foodwise.auth/
+├── domain/              # pure Java: User aggregate (authorities resolution, OAuth linking),
+│                        #   RefreshToken aggregate (rotation + expiry invariants, SHA-256 hashing), VO ids
+├── application/
+│   ├── port/in/         # AuthUseCase, UserQueryUseCase, RefreshTokenMaintenanceUseCase (+ commands)
+│   ├── port/out/        # UserRepository, RefreshTokenRepository, TokenService,
+│   │                    #   GoogleTokenVerifier, AppleTokenVerifier, UserEventPublisher
+│   └── usecase/         # AuthService, RefreshTokenMaintenanceService — @Transactional boundaries
+├── adapter/
+│   ├── in/rest/         # AuthController, InternalAuthController, RefreshTokenCookieFactory,
+│   │                    #   wire DTOs (+ toCommand mapping)
+│   ├── in/scheduler/    # RefreshTokenCleanupJob — delegates to the maintenance use case
+│   └── out/
+│       ├── persistence/ # JPA entities, Spring Data repos, User/RefreshToken persistence adapters
+│       ├── oauth/       # GoogleTokenVerifierAdapter, AppleTokenVerifierAdapter — OAuth SDK ACL
+│       ├── token/       # JwtTokenServiceAdapter — wraps the shared JwtProvider
+│       └── messaging/   # UserEventPublisherAdapter (transactional outbox)
+└── config/              # Spring wiring: security, JWT/cookie, Kafka
+```
+
+Layer rules are enforced by [`HexagonalArchitectureTest`](src/test/java/kh/karazin/foodwise/auth/architecture/HexagonalArchitectureTest.java) (ArchUnit, runs in `gradlew test` and CI): `domain` depends on no framework and no outer layer; `application` talks to the outside world only through ports; `@RestController` / `@KafkaListener` / `@Entity` types exist only in their adapter packages.
+
+The **OAuth provider SDKs are confined to the adapter layer**. The application layer depends only on the `GoogleTokenVerifier` / `AppleTokenVerifier` ports; the Google `google-api-client` library and the Apple JWKS/JWT handling live in `GoogleTokenVerifierAdapter` and `AppleTokenVerifierAdapter` (anti-corruption layer), which return plain `GoogleUserInfo` / `AppleUserInfo` records. Likewise the JWT machinery sits behind `TokenService` (`JwtTokenServiceAdapter` wraps the shared `JwtProvider`). The rotation and single-use invariants live in the [`RefreshToken`](src/main/java/kh/karazin/foodwise/auth/domain/RefreshToken.java) aggregate (`issue` / `hashOf` / `ensureNotExpired` / `revoke`), and authority resolution lives in the [`User`](src/main/java/kh/karazin/foodwise/auth/domain/User.java) aggregate (`resolveAuthorities`, tolerant of unknown roles).
+
+---
+
 ## Engineering Highlights
 
 - **Refresh token in an httpOnly cookie, never in the response body (ADR 0013).** `RefreshTokenCookieFactory` emits `Set-Cookie: refreshToken=…; HttpOnly; Secure; SameSite=Strict; Path=/auth; Max-Age=<remaining TTL>` on every token-issuing endpoint, and the wire DTO (`AuthTokenResponse`) carries only the access token. An XSS payload on the frontend therefore cannot exfiltrate the 30-day credential. `Path=/auth` + `SameSite=Strict` double as the CSRF defence for the cookie-based refresh/logout endpoints. Locked by `AuthControllerTest`.
 
-- **Refresh-token rotation with SHA-256 storage.** On every `/auth/refresh-token` call the old token is immediately revoked and a new pair is issued. Only the SHA-256 hex digest of the raw token is persisted in `refresh_tokens.token`, so a DB read does not expose a live credential. See `AuthService.java:159–182` and `AuthService.java:254`.
+- **Refresh-token rotation with SHA-256 storage.** On every `/auth/refresh-token` call the old token is immediately revoked and a new pair is issued. The rotation and expiry invariants live in the `RefreshToken` domain aggregate (`revoke()`, `ensureNotExpired()`), and only the SHA-256 hex digest of the raw token is persisted in `refresh_tokens.token` (`RefreshToken.hashOf`), so a DB read does not expose a live credential. Orchestrated by `AuthService.refreshToken`.
 
-- **Timing-safe login against user enumeration.** A stable dummy bcrypt hash (`ENUMERATION_GUARD_HASH`) is compared on every login attempt, including ones where the email does not exist. This makes the response time identical for an unknown email and a wrong password, closing the timing side-channel that leaked account existence. Verified by a dedicated test (`AuthServiceTest.java:153–203`) that asserts both branches throw the same HTTP 401 with the same message.
+- **Timing-safe login against user enumeration.** A stable dummy bcrypt hash (`ENUMERATION_GUARD_HASH`) is compared on every login attempt, including ones where the email does not exist. This makes the response time identical for an unknown email and a wrong password, closing the timing side-channel that leaked account existence. Verified by a dedicated test in `AuthServiceTest` that asserts both branches throw the same HTTP 401 with the same message.
 
-- **BCrypt password hashing.** `SecurityConfig.java:69` wires `BCryptPasswordEncoder` as the `PasswordEncoder` bean. Passwords are never stored in any recoverable form; OAuth-only accounts have no password column value at all.
+- **BCrypt password hashing.** `SecurityConfig` wires `BCryptPasswordEncoder` as the `PasswordEncoder` bean. Passwords are never stored in any recoverable form; OAuth-only accounts have no password column value at all.
 
-- **Transactional Outbox for `user.created`.** The Kafka publish goes through `OutboxPublisher` (from `fw-common`), which writes to the `outbox_events` table inside the same transaction as the `users` insert. A separate relay job publishes from the outbox to Kafka, guaranteeing at-least-once delivery even if the broker is temporarily unavailable. `KafkaConfig.java:35` configures the producer with `enable.idempotence=true`, `acks=all`, and a transactional prefix `auth-tx-`.
+- **Transactional Outbox for `user.created`.** The Kafka publish goes through `OutboxPublisher` (from `fw-common`), behind the `UserEventPublisher` port (`UserEventPublisherAdapter`), which writes to the `outbox_events` table inside the same transaction as the `users` insert. A separate relay job publishes from the outbox to Kafka, guaranteeing at-least-once delivery even if the broker is temporarily unavailable. `KafkaConfig` configures the producer with `enable.idempotence=true`, `acks=all`, and a transactional prefix `auth-tx-`.
 
-- **Google and Apple Sign-In with account linking.** `GoogleOAuthService.java` verifies ID tokens using the official `google-api-client` library. `AppleOAuthService.java` fetches Apple's JWKS from `https://appleid.apple.com/auth/keys`, reconstructs `RSAPublicKey` objects, and validates the JWT signature — no third-party Apple library required. Both services support linking: if the OAuth email matches an existing password-based account, the provider ID is attached rather than a duplicate account being created (`AuthService.java:111–125`, `AuthService.java:136–141`).
+- **Google and Apple Sign-In with account linking.** `GoogleTokenVerifierAdapter` verifies ID tokens using the official `google-api-client` library. `AppleTokenVerifierAdapter` fetches Apple's JWKS from `https://appleid.apple.com/auth/keys`, reconstructs `RSAPublicKey` objects, and validates the JWT signature — no third-party Apple library required. Both adapters sit behind ports so the SDKs never leak into the application layer (anti-corruption layer). Linking is a domain concern: if the OAuth email matches an existing password-based account, `User.linkGoogle` / `User.linkApple` attaches the provider ID rather than a duplicate account being created.
 
-- **Apple private-relay email handling.** When Apple hides the user's email, the service synthesises `{appleId}@privaterelay.appleid.com` as the stored address so the account row always has a non-null email (`AuthService.java:142–148`). Covered by `AuthServiceTest.java:324–339`.
+- **Apple private-relay email handling.** When Apple hides the user's email, `AuthService.loginWithApple` synthesises `{appleId}@privaterelay.appleid.com` as the stored address so the account row always has a non-null email. Covered by `AuthServiceTest`.
 
-- **Scheduled cleanup of expired tokens.** `RefreshTokenCleanupJob.java` runs every six hours (`0 0 */6 * * *`) to delete expired or revoked rows from `refresh_tokens`, keeping the table bounded without manual maintenance.
+- **Scheduled cleanup of expired tokens.** The `RefreshTokenCleanupJob` driving adapter runs every six hours (`0 0 */6 * * *`) and delegates to `RefreshTokenMaintenanceUseCase`, which deletes expired or revoked rows from `refresh_tokens`, keeping the table bounded without manual maintenance.
 
-- **Internal contract — no envelope, no field leak.** `GET /internal/users/{userId}` returns a plain `InternalUserInfoDto` (id, email, isActive only). Auth-internal fields — `password`, `authorities`, `googleId`, `appleId` — are never serialised in the response. Enforced by `InternalAuthControllerTest.java:52–71`.
+- **Internal contract — no envelope, no field leak.** `GET /internal/users/{userId}` returns a plain `InternalUserInfoDto` (id, email, isActive only). Auth-internal fields — `password`, `authorities`, `googleId`, `appleId` — are never serialised in the response. Enforced by `InternalAuthControllerTest`.
 
 - **Database credentials via env with dev-defaults.** All secrets are injected through `${SPRING_DATASOURCE_*}` / `${JWT_SECRET_*}` / `${INTERNAL_SERVICE_SECRET}` environment variables. Dev-mode defaults (localhost PostgreSQL) allow `./gradlew bootRun` with no `.env` file.
 
@@ -191,6 +222,10 @@ SWAGGER_ENABLED=true ./gradlew :fw-auth-service:bootRun
 | `AuthControllerTest` | Controller slice (standalone MockMvc) | ADR 0013 transport contract: refresh token never in the JSON body; cookie attributes (`HttpOnly`, `SameSite=Strict`, `Path=/auth`, 30-day `Max-Age`, no `Secure` in dev config); `/auth/refresh-token` reads the cookie and rotates it, `401` without it; `/auth/logout` revokes + expires the cookie and stays idempotent without one. |
 | `InternalAuthControllerTest` | Controller slice (standalone MockMvc) | `GET /internal/users/{id}` returns plain `InternalUserInfoDto` with no envelope; forbidden fields (`password`, `authorities`, `googleId`, `appleId`) absent; `USER_NOT_FOUND` maps to HTTP 404; `GET /internal/validate-token` returns `{valid: true}`. |
 | `SecurityConfigTest` | Metadata smoke test | `@EnableMethodSecurity` annotation is present on `SecurityConfig` — guards against silent removal during refactoring. |
+| `UserTest` | Pure-domain unit | `User` factories (register / Google / Apple), OAuth linking, and `resolveAuthorities` (known-role parsing, tolerant skip of unknown roles, default `CLIENT`). |
+| `RefreshTokenTest` | Pure-domain unit | `RefreshToken` invariants: deterministic SHA-256 `hashOf`, hash-not-raw on `issue`, `ensureNotExpired` past/future, `revoke`. |
+| `UserPersistenceAdapterTest` | Adapter unit (Mockito) | Mapping: a new user keeps its domain-allocated id (INSERT path); an existing user reconciles only the OAuth provider ids (UPDATE path); entity → domain round-trip. |
+| `HexagonalArchitectureTest` | ArchUnit | Layer boundaries (ADR 0014): pure domain, application-via-ports-only, controllers/listeners/entities confined to adapters. |
 
 There are no integration tests using Testcontainers in this service at present; the Kafka producer path is covered by the outbox contract in `fw-common` tests.
 

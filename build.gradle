@@ -66,6 +66,9 @@ dependencies {
     testImplementation 'org.springframework.security:spring-security-test'
     testImplementation 'net.bytebuddy:byte-buddy:1.17.5'
     testImplementation 'net.bytebuddy:byte-buddy-agent:1.17.5'
+
+    // ArchUnit — enforces the hexagonal layering (ADR 0014)
+    testImplementation 'com.tngtech.archunit:archunit-junit5:1.4.2'
 }
 
 tasks.named('test') {
